@@ -95,15 +95,18 @@ class TrainingSignalConfig(BaseModel):
     time_move_ms: float = Field(
         default=500.0, description="Movement phase duration (ms)"
     )
+    time_locked_with_feedback_ms: float = Field(
+        default=350.0, description="Movement locked phase duration (ms)"
+    )
     time_post_ms: float = Field(
-        default=350.0, description="Post-movement phase duration (ms)"
+        default=0.0, description="Post-movement phase duration (ms)"
     )
 
     @property
     def sequence_duration_ms(self) -> float:
         """Total sequence duration in milliseconds."""
-        return self.time_prep_ms + self.time_move_ms + self.time_post_ms
-
+        #return self.time_prep_ms + self.time_move_ms + self.time_post_ms
+        return self.time_prep_ms + self.time_move_ms + self.time_locked_with_feedback_ms + self.time_post_ms
 
 class InferenceConfig(BaseModel):
     """Parameters for standalone inference evaluation."""
@@ -111,7 +114,7 @@ class InferenceConfig(BaseModel):
     trajectories: List[TrajectorySpec] = Field(
         default_factory=lambda: [
             TrajectorySpec(init_angle_deg=90, target_angle_deg=140),
-            TrajectorySpec(init_angle_deg=90, target_angle_deg=20),
+            #TrajectorySpec(init_angle_deg=90, target_angle_deg=20),
         ]
     )
 

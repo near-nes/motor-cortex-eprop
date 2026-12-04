@@ -11,6 +11,8 @@ from minjerk_dynamics import generate_motor_commands, generate_trajectory
 
 from .config_schema import TrainingSignalConfig, TrajectorySpec
 
+from scipy.ndimage import gaussian_filter1d
+
 
 def signal_to_pos_neg_rates(
     signal: np.ndarray, kp: float, base_rate: float
@@ -85,12 +87,20 @@ def sample_trajectory_indices(
 
     raise ValueError(f"Unknown sampling strategy: {strategy!r}")
 
+def generate_ou_noise(length, dt=0.001, theta=0.15, sigma=0.02):
+    noise = np.zeros(length)
+    for t in range(1, length):
+        # Mean-reverting drift + Brownian motion
+        noise[t] = noise[t-1] + theta * (-noise[t-1]) * dt + sigma * np.sqrt(dt) * np.random.randn()
+    return noise
+
 
 def generate_training_signals(
     spec: TrajectorySpec,
     cfg: TrainingSignalConfig,
     resolution_ms: float,
     input_shift_ms: float = 0.0,
+    #mc_scale: float = 1.0,   # <-- NEW PARAM
 ) -> TrainingSignals:
     """Build input trajectory + target rate arrays for one trajectory.
 
@@ -112,10 +122,24 @@ def generate_training_signals(
         resolution_ms=resolution_ms,
         time_prep_ms=cfg.time_prep_ms,
         time_move_ms=cfg.time_move_ms,
-        time_locked_with_feedback_ms=0,
+        time_locked_with_feedback_ms=cfg.time_locked_with_feedback_ms, # ricorda che prima era settato a zero
         time_post_ms=cfg.time_post_ms,
         m1_delay_ms=input_shift_ms,
     )
+
+    ## Comment the following code lines if you don't want to apply noise to the input trajectories
+    # Define the noise standard deviation (in radians)
+    noise_std = 0.05  # Adjust depending on how much noise you want
+
+    # Add zero-mean Gaussian white noise
+    noise = np.random.normal(loc=0.0, scale=noise_std, size=full_traj.shape)
+    ou_noise = generate_ou_noise(len(full_traj))
+
+    # Smooth white noise over time to make it biologically realistic
+    smooth_noise = gaussian_filter1d(noise, sigma=5)  # sigma controls smoothness
+
+    noisy_traj = full_traj + smooth_noise
+    #noisy_traj = full_traj + ou_noise
 
     # Motor commands → target rates for step_rate_generator
     full_mc = generate_motor_commands(
@@ -124,16 +148,22 @@ def generate_training_signals(
         resolution_ms=resolution_ms,
         time_prep_ms=cfg.time_prep_ms,
         time_move_ms=cfg.time_move_ms,
-        time_locked_with_feedback_ms=0,
+        time_locked_with_feedback_ms=cfg.time_locked_with_feedback_ms, # ricorda che prima era settato a zero
         time_post_ms=cfg.time_post_ms,
         inertia=cfg.inertia,
     )
+
+    # Normalize to consistent range across the whole pool
+    #full_mc_normalized = full_mc / mc_scale
+
     target_pos, target_neg = signal_to_pos_neg_rates(
         full_mc, cfg.m1_kp, cfg.m1_base_rate
     )
-
+    """target_pos, target_neg = signal_to_pos_neg_rates(
+        full_mc_normalized, cfg.m1_kp, cfg.m1_base_rate
+    )"""
     return TrainingSignals(
-        input_trajectory=full_traj,
+        input_trajectory=noisy_traj, #full_traj,
         target_rates_pos=target_pos,
         target_rates_neg=target_neg,
     )

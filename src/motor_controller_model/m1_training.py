@@ -27,6 +27,9 @@ from .utils import install_nestml_module
 from .background import connect_background_poisson
 from .training_outputs import TrainingOutputs
 
+from .config_schema import TrainingSignalConfig, TrajectorySpec
+from minjerk_dynamics import generate_motor_commands, generate_trajectory
+
 _log = structlog.get_logger("m1_train")
 
 
@@ -49,6 +52,26 @@ def setup_nest_kernel(
 # Training sub-steps
 # ---------------------------------------------------------------------------
 
+def compute_mc_pool_scale(
+    trajectories: List[TrajectorySpec],
+    cfg: TrainingSignalConfig,
+    resolution_ms: float,
+) -> float:
+    """Compute a single global scale factor for motor commands across the pool."""
+    peaks = []
+    for spec in trajectories:
+        mc = generate_motor_commands(
+            init_angle_rad=np.deg2rad(spec.init_angle_deg),
+            target_angle_rad=np.deg2rad(spec.target_angle_deg),
+            resolution_ms=resolution_ms,
+            time_prep_ms=cfg.time_prep_ms,
+            time_move_ms=cfg.time_move_ms,
+            time_locked_with_feedback_ms=cfg.time_locked_with_feedback_ms,
+            time_post_ms=cfg.time_post_ms,
+            inertia=cfg.inertia,
+        )
+        peaks.append(np.max(np.abs(mc)))
+    return max(peaks)  # or np.percentile(peaks, 95) for robustness to outliers
 
 def _generate_all_signals(
     config: MotorControllerConfig,
@@ -63,12 +86,20 @@ def _generate_all_signals(
         rng=rng,
     )
 
+    # NEW: compute pool-wide MC scale once
+    """mc_scale = compute_mc_pool_scale(
+        config.training.trajectories,
+        config.training,
+        config.simulation.step,
+    )"""
+
     all_signals = [
         generate_training_signals(
             config.training.trajectories[idx],
             config.training,
             config.simulation.step,
             config.task.input_shift_ms,
+            #mc_scale,  # <-- pass it down
         )
         for idx in schedule
     ]
@@ -107,20 +138,20 @@ def _create_planner_neurons(
         },
     )
 
-    # planner_neg = nest.Create("tracking_neuron_nestml", n_input)
-    # nest.SetStatus(
-    #     planner_neg,
-    #     {
-    #         "kp": tcfg.planner_kp,
-    #         "base_rate": tcfg.planner_base_rate,
-    #         "pos": False,
-    #         "traj": full_traj.tolist(),
-    #         "simulation_steps": sim_steps,
-    #     },
-    # )
+    """planner_neg = nest.Create("tracking_neuron_nestml", n_input)
+    nest.SetStatus(
+        planner_neg,
+        {
+            "kp": tcfg.planner_kp,
+            "base_rate": tcfg.planner_base_rate,
+            "pos": False,
+            "traj": full_traj.tolist(),
+            "simulation_steps": sim_steps,
+        },
+    )"""
 
     network.connect(planner_pos)
-    # network.connect(planner_neg)
+    #network.connect(planner_neg)
 
 
 def _build_learning_window_schedule(
@@ -292,11 +323,111 @@ def _compute_loss(events_mm_out, timings) -> np.ndarray:
     for sender in set(senders):
         mask = senders == sender
         error = (readout[mask] - target[mask]) ** 2
-        loss_list.append(
-            0.5 * np.add.reduceat(error, np.arange(0, task_steps, seq_steps))
-        )
+        #loss_list.append(
+        #    0.5 * np.add.reduceat(error, np.arange(0, task_steps, seq_steps))
+        #)
+        ## --- SOSTITUITO DA ME --- ##
+        # Normalization of the loss in order to see better what happen
+        per_phase_loss = 0.5 * np.add.reduceat(error, np.arange(0, task_steps, seq_steps))
+        loss_list.append(per_phase_loss / seq_steps)
+        ## ------------------------ ##
     return np.sum(loss_list, axis=0)
 
+### AGGIUNTA DA ME ###
+def _compute_firing_rate(spike_recorder, print_per_neuron=False):
+
+    events = spike_recorder.get("events")
+    spike_times = events["times"]
+    spike_senders = events["senders"]
+
+    # Number of spikes
+    n_spikes = len(spike_times)
+
+    sim_time_seconds = nest.GetKernelStatus("biological_time") / 1000.0
+
+    # Return the complete list of the senders IDs (with no repetitions) and the number of occurrences of each
+    unique_senders, counts = np.unique(
+        spike_senders,
+        return_counts=True
+    )
+    count_map = dict(zip(unique_senders.astype(int), counts))
+    firing_rates = (counts / sim_time_seconds)
+
+    if print_per_neuron:
+        for neuron_id, rate in zip(
+                unique_senders,
+                firing_rates
+        ):
+            print(
+                f"Neuron {neuron_id}: "
+                f"{rate:.2f} Hz"
+            )
+
+    return unique_senders, firing_rates
+
+def freeze_eprop_plasticity():
+    # 1. Cancel the feedback pathway that carries the learning signal
+    conns_ls = nest.GetConnections(synapse_model="eprop_learning_signal_connection")
+    if len(conns_ls) > 0:
+        nest.SetStatus(conns_ls, {"weight": 0.0})
+
+    # 2. Zero the learning rate of every plastic e-prop synapse model in use
+    for syn_model in nest.synapse_models:
+        if "eprop" in syn_model and "learning_signal" not in syn_model:
+            if len(nest.GetConnections(synapse_model=syn_model)) > 0:
+                nest.SetDefaults(syn_model, {"optimizer": {"eta": 0.0}})
+
+def per_phase_rates(events, rec_ids, config, timings, seq_indices, shift_ms=None, signals=None, label=""):
+    """ Print mean recurrent firing rates (Hz) per phase and neuron group. """
+
+    tcfg, nn = config.training, config.neurons
+    shift = config.task.input_shift_ms if shift_ms is None else shift_ms
+    seq_ms, step = timings.sequence_ms, timings.step_ms
+
+    bounds = np.cumsum([
+        0.0,
+        tcfg.time_prep_ms - shift,
+        tcfg.time_move_ms,
+        tcfg.time_locked_with_feedback_ms + shift,
+        tcfg.time_post_ms,
+    ])
+    names = ["prep", "move", "hold", "post"]
+
+    ids = np.asarray(rec_ids)
+    n = len(ids)
+    times = np.asarray(events["times"])
+    senders = np.asarray(events["senders"])
+    in_pop = (senders >= ids.min()) & (senders <= ids.max())
+    times, local = times[in_pop], senders[in_pop] - ids.min()
+
+    # Order of creation in M1Network.build_network: exc regular, exc adaptive, inh
+    groups = {
+        "all": slice(0, n),
+        "exc_regular": slice(0, nn.n_exc_regular),
+        "exc_adapt": slice(nn.n_exc_regular, nn.n_exc),
+        "inh": slice(nn.n_exc, nn.n_rec),
+    }
+
+    print(f"\n=== per-phase recurrent rates {label} ===")
+    for s in seq_indices:
+        t0 = s * seq_ms
+        extra = ""
+        if signals is not None:  # plateau angle identifies the trajectory
+            k = int(bounds[2] / step) - 1
+            extra = f" (angle at end of move: {np.rad2deg(signals[s].input_trajectory[k]):.0f} deg)"
+        print(f"sequence {s}{extra}")
+        for name, lo, hi in zip(names, bounds[:-1], bounds[1:]):
+            if hi <= lo:
+                continue
+            m = (times >= t0 + lo) & (times < t0 + hi)
+            rate = np.bincount(local[m], minlength=n) / ((hi - lo) / 1000.0)
+            parts = []
+            for gname, sl in groups.items():
+                r = rate[sl]
+                if len(r):
+                    parts.append(f"{gname}: {r.mean():5.1f}±{r.std():5.1f} Hz, "
+                                 f">50Hz: {100 * np.mean(r > 50):3.0f}%")
+            print(f"  {name:5s} | " + " | ".join(parts))
 
 # ---------------------------------------------------------------------------
 # Main orchestrator
@@ -328,6 +459,14 @@ def train_m1(
 
     # Build network in training mode
     network = M1Network(config)
+
+    ### AGGIUNTO DA ME ###
+    #flush_margin_steps = 2
+    #network.build_network(
+    #    simulation_time_ms=timings.task_ms + flush_margin_steps * timings.step_ms,
+    #    train=True
+    #)
+    ### ------------- ###
     network.build_network(simulation_time_ms=timings.task_ms, train=True)
 
     # Connect background Poisson drive to recurrent neurons
@@ -340,7 +479,7 @@ def train_m1(
     # Wire up training-specific NEST objects
     _create_planner_neurons(network, all_signals, config)
     _create_target_generators(network, all_signals, timings, config)
-    mm_out, mm_rec, spike_recorder, spike_recorder_rb = _create_recorders(
+    mm_out, mm_rec, spike_recorder, spike_recorder_rb= _create_recorders(
         network, timings, config
     )
 
@@ -355,7 +494,81 @@ def train_m1(
     # Run simulation
     _log.debug("simulating", sim_ms=timings.task_ms)
     nest.Simulate(timings.task_ms)
+
+    #nest.Simulate(timings.task_ms - 3000.0)
     network.trained = True
+
+
+    """nest.SetStatus(
+        nest.GetConnections(synapse_model="eprop_learning_signal_connection"),
+        {"weight": 0.0},
+    )
+    for syn_model in nest.synapse_models:
+        if "eprop" in syn_model and syn_model != "eprop_learning_signal_connection":
+            conns = nest.GetConnections(synapse_model=syn_model)
+            if len(conns) > 0:
+                #nest.SetStatus(conns, {"eta": 0.0})
+                nest.SetDefaults("eprop_synapse",
+                                 dict(optimizer=dict(eta=0.0)))"""
+    #freeze_eprop_plasticity()
+    #nest.Simulate(3000.0)
+
+    ### AGGIUNTO DA ME ###
+
+    ## FIRING RATE CHECK ##
+    """print("BEFORE FLUSH \n")
+
+    senders_rec, firing_rates_rec = _compute_firing_rate(spike_recorder)
+    min_firing_rate_rec = np.min(firing_rates_rec)
+    max_firing_rate_rec = np.max(firing_rates_rec)
+    print(f"Minimum firing rate of recurrent neurons: {min_firing_rate_rec:.2f} Hz")
+    print(f"Maximum firing rate of recurrent neurons: {max_firing_rate_rec:.2f} Hz")
+    min_idx_rec = np.argmin(firing_rates_rec)
+    min_neuron_rec = senders_rec[min_idx_rec]
+    print(f"The neuron with the minimum firing rate of recurrent neurons: {min_neuron_rec:.2f} Hz")
+
+    senders_rb, firing_rates_rb = _compute_firing_rate(spike_recorder_rb)
+    min_firing_rate_rb = np.min(firing_rates_rb)
+    max_firing_rate_rb = np.max(firing_rates_rb)
+    print(f"Minimum firing rate of RB neurons: {min_firing_rate_rb:.2f} Hz")
+    print(f"Maximum firing rate of RB neurons: {max_firing_rate_rb:.2f} Hz")
+    min_idx_rb = np.argmin(firing_rates_rb)
+    min_neuron_rb = senders_rb[min_idx_rb]
+    print(f"The meuron with the minimum firing rate of RB neurons: {min_neuron_rb:.2f} Hz")
+    ## ---------------- ##
+
+    weights_post_before_flush = {
+        "rec_rec": get_weights(network.nrns_rec, network.nrns_rec),
+        "rb_rec": get_weights(network.nrns_rb, network.nrns_rec),
+        #"rec_out": get_weights(network.nrns_rec, nrns_out),
+    }
+
+    iter_duration_ms = (
+            timings.n_timesteps_per_sequence * timings.n_samples * timings.step_ms
+    )
+    last_iter_start_ms = timings.task_ms - iter_duration_ms
+
+    print(f"The weights of recurrent neurons: {weights_post_before_flush['rec_rec']['weight']}")"""
+
+    ##### ................ devo continuare qui ......
+
+    # Force any synapse whose presynaptic neuron didn't spike near the end
+    # of training to apply its pending gradient before we read out weights.
+    #network.force_final_update(margin_ms=flush_margin_steps)
+
+    ## FIRING RATE CHECK ##
+    """print("AFTER FLUSH \n")
+
+    senders_rec, firing_rates_rec = _compute_firing_rate(spike_recorder)
+    min_firing_rate_rec = np.min(firing_rates_rec)
+    print(f"Minimum firing rate of recurrent neurons: {min_firing_rate_rec:.2f} Hz")
+
+    senders_rb, firing_rates_rb = _compute_firing_rate(spike_recorder_rb)
+    min_firing_rate_rb = np.min(firing_rates_rb)
+    print(f"Minimum firing rate of RB neurons: {min_firing_rate_rb:.2f} Hz")
+    ### -------------- ###
+
+    """
     network.save_weights(artifacts_dir / "trained_weights.npz")
 
     weights_post = {
@@ -374,6 +587,14 @@ def train_m1(
     last_iter_start_ms = timings.task_ms - timings.sequence_ms
 
     events_rec = spike_recorder.get("events")
+
+    # Compute the rate of the recurrent neurons per phase
+    n_seq = timings.n_samples
+    per_phase_rates(events_rec, network.nrns_rec.tolist(), config, timings,
+                    seq_indices=range(n_seq - 4, n_seq), # last 4 sequences
+                    signals=all_signals, label="(training, last 4 sequences)",
+                    )
+
     spike_times = events_rec["times"]
     spike_senders = events_rec["senders"]
 
