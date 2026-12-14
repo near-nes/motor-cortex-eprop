@@ -487,7 +487,7 @@ def train_m1(
     nrns_out = network.nrns_out_p + network.nrns_out_n
     weights_pre = {
         "rec_rec": get_weights(network.nrns_rec, network.nrns_rec),
-        "rb_rec": get_weights(network.nrns_rb, network.nrns_rec),
+        "rb_rec": get_weights(network.nrns_rb_to_rec, network.nrns_rec),
         "rec_out": get_weights(network.nrns_rec, nrns_out),
     }
 
@@ -574,7 +574,7 @@ def train_m1(
     weights_post = {
         "rec_rec": get_weights(network.nrns_rec, network.nrns_rec),
         "rec_out": get_weights(network.nrns_rec, nrns_out),
-        "rb_rec": get_weights(network.nrns_rb, network.nrns_rec),
+        "rb_rec": get_weights(network.nrns_rb_to_rec, network.nrns_rec),
     }
 
     # Loss calculation

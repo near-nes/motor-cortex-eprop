@@ -38,6 +38,14 @@ def get_weights(pop_pre, pop_post):
     return conns
 
 
+def line_delays(spec, step_ms):
+    """Distinct delay-line delays: spec.levels values spread evenly in spec.uniform_ms,
+    rounded to the step (at least one step)."""
+    low, high = spec.uniform_ms
+    levels = np.linspace(low, high, spec.levels)
+    return np.unique(np.maximum(step_ms, np.round(levels / step_ms) * step_ms))
+
+
 class M1Network:
     def __init__(self, config: MotorControllerConfig):
         self._log: structlog.BoundLogger = structlog.get_logger("m1_network")
@@ -49,6 +57,9 @@ class M1Network:
         self.nrns_out_n = None
         self.nrns_rb = None
         self.nrns_parrot = None
+        # Population projecting to the recurrent layer: nrns_rb, or its delay lines
+        self.nrns_rb_to_rec = None
+        self.delay_lines = []
 
     def save_weights(self, path: Path):
         """Saves trained weights to file and keeps them in memory."""
@@ -56,7 +67,7 @@ class M1Network:
         self.saved_weights = {
             "rec_rec": get_weights(self.nrns_rec, self.nrns_rec),
             "rec_out": get_weights(self.nrns_rec, nrns_out),
-            "rb_rec": get_weights(self.nrns_rb, self.nrns_rec),
+            "rb_rec": get_weights(self.nrns_rb_to_rec, self.nrns_rec),
         }
         np.savez(path, **self.saved_weights)
         self._log.debug("weights saved", path=str(path))
@@ -162,6 +173,27 @@ class M1Network:
         )
         for i, nrn in enumerate(self.nrns_rb):
             nest.SetStatus(nrn, {"desired": desired_rates[i]})
+
+        # Optional RB delay lines: one parrot copy of the RB layer per delay
+        self.nrns_rb_to_rec = self.nrns_rb
+        self.delay_lines = []
+        if rbf_cfg.synapse_delays is not None:
+            for delay in line_delays(rbf_cfg.synapse_delays, step_ms):
+                line = nest.Create("parrot_neuron", n_rb)
+                nest.Connect(
+                    self.nrns_rb,
+                    line,
+                    "one_to_one",
+                    {
+                        "synapse_model": "static_synapse",
+                        "weight": 1.0,
+                        "delay": float(delay),
+                    },
+                )
+                self.delay_lines.append(line)
+            self.nrns_rb_to_rec = self.delay_lines[0]
+            for line in self.delay_lines[1:]:
+                self.nrns_rb_to_rec += line
 
         # 2. Create Recurrent & Output Neurons
         n_rec = self.config.neurons.n_rec
@@ -285,20 +317,25 @@ class M1Network:
         g = syn_cfg.g
 
         # RB -> Rec
-        nest.Connect(
-            self.nrns_rb,
-            self.nrns_rec,
-            "all_to_all",
-            {
-                "synapse_model": "eprop_synapse_m1_exc",
-                "delay": syn_cfg.static_delay,
-                "weight": nest.math.redraw(
-                    nest.random.normal(mean=w_input, std=w_input * 0.1),
-                    min=optimizer_exc.Wmin,
-                    max=optimizer_exc.Wmax,
-                ),
-            },
-        )
+        if self.delay_lines:
+            self._connect_rb_delay_lines(
+                w_input, optimizer_exc.Wmin, optimizer_exc.Wmax, syn_cfg.static_delay
+            )
+        else:
+            nest.Connect(
+                self.nrns_rb,
+                self.nrns_rec,
+                "all_to_all",
+                {
+                    "synapse_model": "eprop_synapse_m1_exc",
+                    "delay": syn_cfg.static_delay,
+                    "weight": nest.math.redraw(
+                        nest.random.normal(mean=w_input, std=w_input * 0.1),
+                        min=optimizer_exc.Wmin,
+                        max=optimizer_exc.Wmax,
+                    ),
+                },
+            )
 
         params_conn_bernoulli = {
             "rule": "pairwise_bernoulli",
@@ -358,6 +395,15 @@ class M1Network:
             nest.Connect(nrns_rec_exc, nrns_out, "all_to_all", params_syn_rec_out)
 
         # Learning-signal feedback to recurrent neurons.
+        if syn_cfg.out_rec_random:
+            # Random sign: each neuron gets its own mix of the two channel errors.
+            w_feedback = nest.random.normal(mean=0.0, std=abs(w_out_rec))
+        else:
+            w_feedback = nest.math.redraw(
+                nest.random.normal(mean=w_out_rec, std=abs(w_out_rec) * 0.1),
+                min=optimizer_exc.Wmin,
+                max=optimizer_exc.Wmax,
+            )
         nest.Connect(
             nrns_out,
             self.nrns_rec,
@@ -365,11 +411,43 @@ class M1Network:
             {
                 "synapse_model": "eprop_learning_signal_connection",
                 "delay": syn_cfg.feedback_delay,
-                "weight": nest.math.redraw(
-                    nest.random.normal(mean=w_out_rec, std=abs(w_out_rec) * 0.1),
-                    min=optimizer_exc.Wmin,
-                    max=optimizer_exc.Wmax,
-                ),
+                "weight": w_feedback,
+            },
+        )
+
+    def _connect_rb_delay_lines(self, w_input, w_min, w_max, delay):
+        """Plastic RB -> Rec synapses through delay lines.
+
+        Each recurrent neuron receives every RB neuron once, from a delay line
+        drawn at random per (RB, Rec) pair.
+        """
+        rng = np.random.default_rng(self.config.rbf.synapse_delays.seed)
+        n_rb, n_rec = len(self.nrns_rb), len(self.nrns_rec)
+        level = rng.integers(0, len(self.delay_lines), size=(n_rb, n_rec))
+        rb_idx, rec_idx = np.meshgrid(
+            np.arange(n_rb), np.arange(n_rec), indexing="ij"
+        )
+        source_ids = np.asarray(self.nrns_rb_to_rec.tolist())
+        sources = source_ids[(level * n_rb + rb_idx).ravel()]
+        targets = np.asarray(self.nrns_rec.tolist())[rec_idx.ravel()]
+
+        # Initial weights from normal(w_input, 10%), redrawn inside [w_min, w_max]
+        weights = rng.normal(w_input, w_input * 0.1, sources.size)
+        out_of_bounds = (weights < w_min) | (weights > w_max)
+        while out_of_bounds.any():
+            weights[out_of_bounds] = rng.normal(
+                w_input, w_input * 0.1, out_of_bounds.sum()
+            )
+            out_of_bounds = (weights < w_min) | (weights > w_max)
+
+        nest.Connect(
+            sources,
+            targets,
+            "one_to_one",
+            {
+                "synapse_model": "eprop_synapse_m1_exc",
+                "delay": np.full(sources.size, float(delay)),
+                "weight": weights,
             },
         )
 
@@ -395,7 +473,7 @@ class M1Network:
                 {"synapse_model": "static_synapse", "weight": weights},
             )
 
-        apply_saved(self.nrns_rb, self.nrns_rec, "rb_rec")
+        apply_saved(self.nrns_rb_to_rec, self.nrns_rec, "rb_rec")
         apply_saved(self.nrns_rec, self.nrns_rec, "rec_rec")
 
         # rec→out: tile trained weights across output populations

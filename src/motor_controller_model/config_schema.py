@@ -165,6 +165,27 @@ class TrainingTimings(BaseModel):
         return self.n_timesteps_per_sequence * self.n_samples * self.step_ms
 
 
+class RBFSynapseDelaysConfig(BaseModel):
+    """Per-synapse RB -> recurrent delays, implemented as parrot-neuron delay lines."""
+
+    uniform_ms: List[float] = Field(
+        min_length=2,
+        max_length=2,
+        description="Range [low, high] of the delays (ms)",
+    )
+    levels: int = Field(
+        default=20,
+        ge=1,
+        description="Number of distinct delays (one delay line each), "
+        "spread evenly in uniform_ms",
+    )
+    seed: int = Field(
+        default=7,
+        description="Seed (numpy default_rng) of the per-synapse delay-line draw "
+        "and of the RB -> recurrent initial weights",
+    )
+
+
 class RBFConfig(BaseModel):
     """RBF/rb_neuron encoding parameters.
 
@@ -200,6 +221,13 @@ class RBFConfig(BaseModel):
     max_peak_rate_hz: float = Field(
         default=800.0,
         description="Maximum peak firing rate for rb_neuron (Hz)",
+    )
+    synapse_delays: RBFSynapseDelaysConfig | None = Field(
+        default=None,
+        description="Each RB -> recurrent synapse gets one of `levels` delays. "
+        "e-prop synapses only take a one-step delay, so each delay is a line of "
+        "parrot neurons repeating the RB layer that much later. "
+        "None = no delay lines.",
     )
 
 
@@ -472,6 +500,12 @@ class SynapsesConfig(BaseModel):
     )
     out_rec: DirectionalSynapseWeightConfig = Field(
         default_factory=DirectionalSynapseWeightConfig
+    )
+    out_rec_random: bool = Field(
+        default=False,
+        description="Draw learning-signal feedback weights from "
+        "normal(0, |out_rec.weight|) (random sign) instead of "
+        "normal(out_rec.weight, 10%)",
     )
 
 
