@@ -179,36 +179,56 @@ def run_inference_test(
     axs[1].set_ylabel(r"$z_{rb}$")
     axs[1].grid(True, linestyle="--", alpha=0.3)
 
-    # Row 2: M1 recurrent spike raster
-    rec_ids = network.nrns_rec.tolist()
-    rec_mask = np.isin(events_rec["senders"], rec_ids)
-    if np.any(rec_mask):
-        axs[2].scatter(
-            events_rec["times"][rec_mask],
-            events_rec["senders"][rec_mask],
-            s=2,
-            color="black",
-            alpha=0.7,
-        )
+    # Row 2: M1 recurrent spike raster, colored by neuron type
+    # (nrns_rec is ordered: regular excitatory, adaptive excitatory, inhibitory)
+    rec_ids = np.asarray(network.nrns_rec.tolist())
+    n_exc_regular = config.neurons.n_exc_regular
+    n_exc = config.neurons.n_exc
+    rec_types = [
+        ("E", rec_ids[:n_exc_regular], "#1b7837"),
+        ("E adapt", rec_ids[n_exc_regular:n_exc], "#7fc97f"),
+        ("I", rec_ids[n_exc:], "#ff7f0e"),
+    ]
+    for label, ids, color in rec_types:
+        type_mask = np.isin(events_rec["senders"], ids)
+        if np.any(type_mask):
+            axs[2].scatter(
+                events_rec["times"][type_mask],
+                events_rec["senders"][type_mask],
+                s=2,
+                color=color,
+                alpha=0.7,
+                label=f"{label} ({len(ids)})",
+            )
     axs[2].set_ylabel(r"$z_{rec}$")
+    axs[2].legend(loc="upper right", markerscale=4, fontsize=8)
     axs[2].grid(True, linestyle="--", alpha=0.3)
 
-    # Row 3: readout signals
+    # Row 3: readout signals, with the target signals dashed
+    target_pos = np.concatenate([sig.target_rates_pos for sig in all_signals])
+    target_neg = np.concatenate([sig.target_rates_neg for sig in all_signals])
+    t_target = np.arange(1, len(target_pos) + 1) * step_ms
     axs[3].plot(
         events["times"][idc_pos],
         events["readout_signal"][idc_pos],
         label="Pos Readout",
         color="blue",
+        alpha=0.6,
     )
     axs[3].plot(
         events["times"][idc_neg],
         events["readout_signal"][idc_neg],
         label="Neg Readout",
         color="red",
+        alpha=0.6,
+    )
+    axs[3].plot(t_target, target_pos, label="Pos Target", color="navy", ls="--", lw=1.2)
+    axs[3].plot(
+        t_target, target_neg, label="Neg Target", color="darkred", ls="--", lw=1.2
     )
     axs[3].set_ylabel("Rate Signal")
     axs[3].set_xlabel("Time (ms)")
-    axs[3].legend()
+    axs[3].legend(ncol=2, fontsize=8)
     axs[3].grid(True, linestyle="--", alpha=0.3)
 
     # Trajectory boundaries
