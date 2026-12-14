@@ -117,6 +117,10 @@ class InferenceConfig(BaseModel):
             #TrajectorySpec(init_angle_deg=90, target_angle_deg=20),
         ]
     )
+    rng_seed: int | None = Field(
+        default=None,
+        description="Random seed for the inference run (None: use simulation.rng_seed)",
+    )
 
 
 class TrainingTimings(BaseModel):

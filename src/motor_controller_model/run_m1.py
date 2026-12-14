@@ -28,16 +28,19 @@ def run_inference_test(
 ):
     """Run standalone inference using tracking_neuron_nestml as planner input."""
     timings = TrainingTimings.from_config(config)
+    rng_seed = config.inference.rng_seed
+    if rng_seed is None:
+        rng_seed = config.simulation.rng_seed
 
     nest.ResetKernel()
     nest.SetKernelStatus(
         {
             "resolution": config.simulation.step,
             "total_num_virtual_procs": config.simulation.total_num_virtual_procs,
-            "rng_seed": config.simulation.rng_seed,
+            "rng_seed": rng_seed,
         }
     )
-    np.random.seed(config.simulation.rng_seed)
+    np.random.seed(rng_seed)
     install_nestml_module(nest_module)
 
     training_cfg = config.training
